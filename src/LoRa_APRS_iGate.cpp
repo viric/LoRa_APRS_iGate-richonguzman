@@ -60,6 +60,7 @@ ___________________________________________________________________*/
 #include "tnc_utils.h"
 #include "ntp_utils.h"
 #include "wx_utils.h"
+#include "afsk.h"
 #include "display.h"
 #include "utils.h"
 #ifdef HAS_A7670
@@ -128,6 +129,8 @@ void setup() {
     Utils::checkRebootMode();
     APRS_IS_Utils::firstConnection();
     SLEEP_Utils::checkSerial();
+
+    afsk_init();
 }
 
 void loop() {
@@ -177,6 +180,7 @@ void loop() {
         NTP_Utils::update();
         TNC_Utils::loop();
         MQTT_Utils::loop();
+        afsk_loop();
 
         Utils::checkDisplayInterval();
         Utils::checkBeaconInterval();
