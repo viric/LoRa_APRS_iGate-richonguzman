@@ -1,6 +1,9 @@
-#include "afsk.h"
 #include <driver/adc.h>
 #include <Arduino.h>
+#include <CRC16.h>
+#include <sstream>
+#include <vector>
+#include "afsk.h"
 
 // sin cos tables for quadrature demodulator
 // At 9600Hz, 8 samples for each bit at 1200bps
@@ -18,15 +21,15 @@ void afsk_init()
         for(int i=0; i < 8; ++i)
         {
             float phase = i * 2 * M_PI / 9600;
-            cos1200[i] = cosf(phase * 1200) * 256.;
-            sin1200[i] = sinf(phase * 1200) * 256.;
-            cos2200[i] = cosf(phase * 2200) * 256.;
-            sin2200[i] = sinf(phase * 2200) * 256.;
+            cos1200[i] = cosf(phase * 1200) * 256. * 256.;
+            sin1200[i] = sinf(phase * 1200) * 256. * 256.;
+            cos2200[i] = cosf(phase * 2200) * 256. * 256.;
+            sin2200[i] = sinf(phase * 2200) * 256. * 256.;
         }
     }
     adc_digi_init_config_s icfg;
     icfg.max_store_buf_size = 8192*2;
-    icfg.conv_num_each_intr = sizeof(adc_digi_output_data_t) * 4096;
+    icfg.conv_num_each_intr = sizeof(adc_digi_output_data_t) * 2048;
     icfg.adc1_chan_mask = ADC1_CHANNEL_6;
     icfg.adc2_chan_mask = 0;
     adc_digi_initialize(&icfg);
@@ -49,72 +52,294 @@ void afsk_init()
     adc_digi_start();
 }
 
-static adc_digi_output_data_t buf[4096];
-
-int32_t conv(int p, const int32_t *table)
+int32_t conv(const int16_t *p, const int32_t *table)
 {
     int32_t o = 0;
-    for(int i=p-7; i <= p; ++i)
+    for(int i=0; i < 8; ++i)
     {
-        o += buf[i].type2.data * *(table++);
+        o += *(p++) * *(table++);
     }
     return o;
 };
 
-void sample(uint16_t bit)
+static String packet;
+
+String afsk_get_packet()
 {
+    String p = packet;
+    packet = "";
+    return p;
 }
 
-void emit(uint8_t bit)
+static void hdlc_frame(const uint8_t *bytes, int len)
+{
+    static CRC16 crc16(0x1021, 0xFFFF, 0xFFFF, true, true);
+
+    if (len > 3)
+    {
+        crc16.restart();
+        /* Subtract 1st byte + 2 bytes of crc from len */
+        crc16.add(bytes+1, len-3);
+        uint16_t crc = crc16.calc();
+        uint16_t crcr = (bytes[len-1] << 8) + bytes[len-2];
+        if (crc != crcr)
+            return;
+        Serial.printf("  CRC received: 0x%04hx == 0x%04hx\r\n", crcr, crc);
+    }
+
+    std::ostringstream ostr;
+    ostr << "aaa"; // Fake LoRa 3 bytes
+
+    Serial.printf("  AX.25 Address: \"");
+    int i;
+    enum { SRC, DEST, EXTRA } state = SRC;
+    std::ostringstream src;
+    for(i=1; i < len; ++i)
+    {
+        bool is_ssid = (i-1) % 7 == 6;
+        if (is_ssid)
+        {
+            int ssid = (bytes[i] >> 1) & 0xf;
+            Serial.printf("-%i, ", ssid);
+            if (ssid > 0)
+            {
+                if (state == SRC)
+                    src << "-" << ssid;
+                else
+                    ostr << "-" << ssid;
+            }
+        }
+        else
+        {
+            char c = bytes[i] >> 1;
+            if (c != ' ')
+            {
+                if (state == SRC)
+                    src << c;
+                else
+                    ostr << c;
+                Serial.printf("%c", c >= 32 ? c : '.');
+            }
+        }
+
+        if (is_ssid)
+        {
+            if (state == SRC)
+            {
+                state = DEST;
+            }
+            else
+            {
+                if (state == DEST)
+                {
+                    ostr << ">" << src.str();
+                }
+                if (bytes[i] & 0x1)
+                {
+                    ostr << ':';
+                    break;
+                }
+                else
+                {
+                    ostr << ',';
+                    state = EXTRA;
+                }
+            }
+        }
+    }
+    Serial.printf("\"\r\n");
+
+    if (i < len)
+    {
+        ++i;
+        Serial.printf("  AX.25 Control (0x3 UI Frame): %hhx\r\n", bytes[i++]);
+    }
+    if (i < len)
+        Serial.printf("  AX.25 ProtocolID (0xf0 no layer3): %hhx\r\n", bytes[i++]);
+
+    Serial.printf("  AX.25 Info: \"");
+    for(; i < len - 2; ++i)
+    {
+        char c = bytes[i] & 0x7f;
+        Serial.printf("%c", c >= 32 ? c : '.');
+        ostr << c;
+    }
+    Serial.printf("\"\r\n");
+
+    packet = String(ostr.str().c_str());
+    Serial.printf("RECEIVED: \"%s\"\r\n", packet.substring(3).c_str());
+}
+
+static void hdlc_byte(uint8_t byte)
+{
+    static uint8_t frame[200];
+    static uint8_t i;
+
+    if (byte == 0x7e)
+    {
+        if (i > 16)
+        {
+            hdlc_frame(frame, i);
+        }
+        i = 1;
+        frame[0] = 0x7e;
+        return;
+    }
+
+    if (i > 0 && i < sizeof(frame))
+    {
+        frame[i++] = byte;
+    }
+}
+
+static void sample(uint8_t bit)
+{
+    static uint8_t byte = 0xff;
+    static uint8_t count = 0;
+    static uint8_t ones = 0;
+    static int errors = 0;
+
+    if (ones == 5)
+    {
+        if (bit == 0)
+        {
+            ones = 0;
+            return;
+        }
+    }
+    if (!bit)
+        ones=0;
+    else if (ones < 8)
+        ones++;
+
+    byte = (bit << 7) | (byte >> 1);
+
+    if (ones > 7)
+    {
+        // Errorr
+        byte = 0xff;
+        count = 0;
+        errors++;
+        return;
+    }
+
+    ++count;
+
+    if (byte == 0x7e)
+    {
+        //Serial.printf("Errors: %i\r\n", errors);
+        hdlc_byte(0x7e);
+        count = 0;
+        byte = 0xff;
+        errors = 0;
+        return;
+    }
+
+    if (count == 8)
+    {
+        hdlc_byte(byte);
+        count = 0;
+    }
+
+}
+
+static void sample_nrz(uint8_t bit)
+{
+    static uint8_t last = 0;
+    sample(last == bit ? 1 : 0);
+    last = bit;
+}
+
+static void emit(uint8_t bit)
 {
     static uint8_t last_bit = 0;
     static uint8_t sampling_phase = 0;
     static uint8_t phase = 0;
+    const int decimal = 4;
 
     if (bit != last_bit)
     {
-        sampling_phase += 1;
-        sampling_phase = sampling_phase % 8;
+        int8_t inc = ((8*decimal + sampling_phase - phase*decimal)%(8*decimal)) > 8*decimal/2 ? -1 : 1;
+        sampling_phase = (sampling_phase + inc) % (8*decimal);
     }
 
-    if (phase == sampling_phase)
+    if (phase == sampling_phase/decimal)
     {
-        sample(bit);
+        sample_nrz(bit);
     }
 
     last_bit = bit;
 
-    ++phase;
+    phase = (phase + 1) % 8;
+}
+
+static void sendserial(uint16_t val)
+{
+#if 0
+    static uint16_t buf[2*9600];
+    static uint16_t i = 0;
+
+    buf[i++] = val;
+    if (i == sizeof(buf)/sizeof(buf[0]))
+    {
+        Serial.write("----\n", 5);
+        Serial.write((const char *)buf, sizeof(buf));
+        Serial.write("----\n", 5);
+        i = 0;
+    }
+#endif
 }
 
 void afsk_loop()
 {
+    static int16_t avg = 0;
+    static adc_digi_output_data_t buf[4096];
     uint32_t len;
-    Serial.println("Checking adc digi");
-    esp_err_t err = adc_digi_read_bytes((uint8_t *)buf, sizeof(buf), &len, 100);
+    //Serial.println("Checking adc digi");
+    esp_err_t err = adc_digi_read_bytes((uint8_t *)(&buf[8]), sizeof(buf) - sizeof(buf[0])*8, &len, 10);
     if (err == ESP_OK)
     {
-        uint32_t avg = 0;
-        uint32_t max = 0;
         int nsamples = len/sizeof(buf[0]);
-        for(int i=0; i < nsamples; ++i)
+        for(int i=8; i < nsamples+8; ++i)
         {
-            uint16_t val = buf[i].type2.data;
-            avg += val;
-            if (val > max)
-                max = val;
-            if (i > 8)
+            int16_t val[8];
+            int16_t newavg = 0;
+            for(int j=0; j < 8; ++j)
             {
-                int32_t w1200 = abs(conv(i, sin1200) + conv(i, cos1200));
-                int32_t w2200 = abs(conv(i, sin2200) + conv(i, cos2200));
+                val[j] = (int16_t) buf[i-7+j].type2.data;
+                newavg += val[j];
+            }
+            sendserial(val[7]);
+            newavg /= 8;
+            if (newavg > avg)
+                avg++;
+            else if (newavg < avg)
+                avg--;
+            int16_t sum = 0;
+            bool threshold = true;
+            if (threshold)
+            {
+                for(int j=0; j < 8; ++j)
+                {
+                    val[j] -= avg;
+                    sum += abs(val[j]);
+                }
+            }
+            if (!threshold || sum > 0)
+            {
+                int32_t w1200 = abs(conv(val, sin1200)) + abs(conv(val, cos1200));
+                int32_t w2200 = abs(conv(val, sin2200)) + abs(conv(val, cos2200));
                 if (w1200 > w2200)
-                    emit(1);
-                else
                     emit(0);
+                else
+                    emit(1);
             }
         }
-        avg = avg / nsamples;
-        Serial.printf("ADC Data received %u bytes, len %u: avg %u max %u\r\n", len, nsamples, avg, max);
+        //Serial.printf("ADC Data received %u bytes, len %u: avg %u max %u\r\n", len, nsamples, avg, max);
+        for(int i=1; i < 8; ++i)
+        {
+            buf[i] = buf[i+nsamples];
+        }
     }
 
     if (err == ESP_ERR_INVALID_STATE)

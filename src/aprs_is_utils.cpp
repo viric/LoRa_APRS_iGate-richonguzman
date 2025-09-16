@@ -28,7 +28,6 @@
 #include "display.h"
 #include "utils.h"
 
-
 extern Configuration        Config;
 extern WiFiClient           aprsIsClient;
 extern uint32_t             lastScreenOn;

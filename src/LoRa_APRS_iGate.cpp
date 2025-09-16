@@ -192,6 +192,10 @@ void loop() {
             packet = LoRa_Utils::receivePacket(); // We need to fetch LoRa packet above APRSIS and Digi
         }
 
+        if (packet == "") {
+            packet = afsk_get_packet();
+        }
+
         if (packet != "") {
             if (Config.aprs_is.active) {    // If APRSIS enabled
                 APRS_IS_Utils::processLoRaPacket(packet); // Send received packet to APRSIS
