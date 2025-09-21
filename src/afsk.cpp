@@ -28,7 +28,8 @@ void afsk_init()
         }
     }
     adc_digi_init_config_s icfg;
-    icfg.max_store_buf_size = 8192*2;
+    /* We need more than 1050ms, usual pause between loop calls. 110% */
+    icfg.max_store_buf_size = 9600*11/10*sizeof(adc_digi_output_data_t);
     icfg.conv_num_each_intr = sizeof(adc_digi_output_data_t) * 2048;
     icfg.adc1_chan_mask = ADC1_CHANNEL_6;
     icfg.adc2_chan_mask = 0;
@@ -92,21 +93,29 @@ static void hdlc_frame(const uint8_t *bytes, int len)
 
     Serial.printf("  AX.25 Address: \"");
     int i;
-    enum { SRC, DEST, EXTRA } state = SRC;
-    std::ostringstream src;
+    enum { DEST, SRC, EXTRA } state = DEST;
+    std::ostringstream dest;
     for(i=1; i < len; ++i)
     {
         bool is_ssid = (i-1) % 7 == 6;
         if (is_ssid)
         {
             int ssid = (bytes[i] >> 1) & 0xf;
-            Serial.printf("-%i, ", ssid);
+            int c = (bytes[i] >> 7) & 0x1;
+            Serial.printf("-%i-C%i, ", ssid, c);
             if (ssid > 0)
             {
-                if (state == SRC)
-                    src << "-" << ssid;
+                if (state == DEST)
+                    dest << "-" << ssid;
                 else
+                {
                     ostr << "-" << ssid;
+                    if (state == EXTRA && c)
+                    {
+                        // c is H-bit in extra fields
+                        ostr << "*";
+                    }
+                }
             }
         }
         else
@@ -114,8 +123,8 @@ static void hdlc_frame(const uint8_t *bytes, int len)
             char c = bytes[i] >> 1;
             if (c != ' ')
             {
-                if (state == SRC)
-                    src << c;
+                if (state == DEST)
+                    dest << c;
                 else
                     ostr << c;
                 Serial.printf("%c", c >= 32 ? c : '.');
@@ -124,15 +133,16 @@ static void hdlc_frame(const uint8_t *bytes, int len)
 
         if (is_ssid)
         {
-            if (state == SRC)
+            if (state == DEST)
             {
-                state = DEST;
+                state = SRC;
             }
             else
             {
-                if (state == DEST)
+                if (state == SRC)
                 {
-                    ostr << ">" << src.str();
+                    // After printing the src we print the dest stored.
+                    ostr << ">" << dest.str();
                 }
                 if (bytes[i] & 0x1)
                 {
@@ -294,12 +304,25 @@ void afsk_loop()
 {
     static int16_t avg = 0;
     static adc_digi_output_data_t buf[4096];
+    static int nsamples_total = 0;
+
+    static uint32_t old_time_ms = 0;
+    static uint32_t max_pause_ms = 0;
+
+    uint32_t t_ms = millis();
+    if (old_time_ms > 0)
+    {
+        max_pause_ms = max(max_pause_ms, t_ms - old_time_ms);
+    }
+    old_time_ms = t_ms;
+
     uint32_t len;
     //Serial.println("Checking adc digi");
     esp_err_t err = adc_digi_read_bytes((uint8_t *)(&buf[8]), sizeof(buf) - sizeof(buf[0])*8, &len, 10);
     if (err == ESP_OK)
     {
         int nsamples = len/sizeof(buf[0]);
+        nsamples_total += nsamples;
         for(int i=8; i < nsamples+8; ++i)
         {
             int16_t val[8];
@@ -344,7 +367,9 @@ void afsk_loop()
 
     if (err == ESP_ERR_INVALID_STATE)
     {
-        Serial.println("  adc invalid state");
+        Serial.printf("  adc invalid state after %i samples, max pause %u ms\r\n", nsamples_total, max_pause_ms);
+        nsamples_total = 0;
+        max_pause_ms = 0;
         adc_digi_stop();
         adc_digi_deinitialize();
         afsk_init();
